@@ -1,1182 +1,300 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { initializeApp } from 'firebase/app';
-import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
-import { getFirestore, doc, addDoc, onSnapshot, collection, query, orderBy, deleteDoc, setDoc, serverTimestamp, setLogLevel } from 'firebase/firestore';
-import { RefreshCcw, TrendingUp, DollarSign, PieChart, LayoutDashboard, Database, Trash2, Zap, Save, Send } from 'lucide-react';
+import { getAuth, signInAnonymously } from 'firebase/auth';
+import { getFirestore, addDoc, onSnapshot, collection, query, serverTimestamp } from 'firebase/firestore';
 
-// Variabili Globali del Canvas
-const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
-const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
-const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+// --- Importazioni di icone Lucide ---
+import { DollarSign, BarChart2, TrendingUp, CheckCircle, AlertTriangle } from 'lucide-react';
 
-// Configurazione API Gemini
-const API_KEY = "";
-const API_URL = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${API_KEY}`;
-const TRANSACTIONS_PATH = "transactions";
-const FUNDS_PATH = "funds";
+// =================================================================
+// CONFIGURAZIONE PER IL DEPLOY PUBBLICO SU VERCEL
+// =================================================================
 
-// Inizializzazione Firebase
+// 1. Configurazione Neutra di Firebase per Vercel
+// Usiamo una configurazione generica per evitare errori di build su Vercel.
+// L'app usa solo l'accesso anonimo per salvare i dati su Firestore.
+const firebaseConfig = { projectId: "placeholder-id" }; 
 const app = initializeApp(firebaseConfig);
 const db = getFirestore(app);
 const auth = getAuth(app);
+const appId = 'app-finanziaria-pubblica'; // ID statico per il percorso del DB
+// =================================================================
 
-// Mappa per memorizzare i colori delle categorie custom per coerenza (fuori dal componente)
-const categoryColors = {};
-const predefinedColors = {
-    'Cibo': '#ef4444',      
-    'Affitto/Casa': '#3b82f6', 
-    'Trasporti': '#f59e0b', 
-    'Svago': '#8b5cf6',    
-    'Risparmio': '#10b981', 
-    'Altro': '#6b7280',     
-    'Stipendio': '#059669', 
-    'Investimenti': '#14b8a6', 
+const INITIAL_BUDGET_STATE = {
+  income: 3000,
+  expenses: 1500,
+  savingsGoal: 500,
+  currentSpent: 0, // Spese variabili totali
+  targetSavings: 500,
 };
-const monthNames = ["Gennaio", "Febbraio", "Marzo", "Aprile", "Maggio", "Giugno",
-  "Luglio", "Agosto", "Settembre", "Ottobre", "Novembre", "Dicembre"
-];
-
-// MODIFICA CRITICA: Definisco i fondi come obiettivi mensili di accantonamento automatico
-const DEFAULT_FUNDS = [
-    // Fondo 1: Spese Fisse Ricorrenti - Obiettivo Mensile Fissato dall'utente per la copertura
-    { id: 'Spese_Fisse_Ricorrenti', name: 'Fondo Spese Fisse Ricorrenti (FSF)', target: 500, current: 0, type: 'Copertura' }, 
-    // Fondo 2: Risparmio/Emergenza - Obiettivo Mensile Fissato dall'utente per il risparmio
-    { id: 'Fondo_Emergenza', name: 'Fondo di Emergenza (FE)', target: 300, current: 0, type: 'Risparmio' } 
-];
-
-// Funzioni di utilità (outside App for memoization benefit)
-const getBackoffDelay = (attempt) => Math.pow(2, attempt) * 1000 + Math.random() * 1000;
-const generateConsistentColor = (category) => {
-    if (predefinedColors[category]) return predefinedColors[category];
-    if (categoryColors[category]) return categoryColors[category];
-    let hash = 0;
-    for (let i = 0; i < category.length; i++) {
-        hash = category.charCodeAt(i) + ((hash << 5) - hash);
-    }
-    const h = hash % 360;
-    const s = 70 + (hash % 30);
-    const l = 50 + (hash % 20);
-    const newColor = `hsl(${h}, ${s}%, ${l}%)`;
-    categoryColors[category] = newColor;
-    return newColor;
-};
-
-// Componente Card Riassuntiva
-const StatCard = ({ title, value, colorClass, icon: Icon, note = null }) => (
-    <div className={`bg-white p-4 rounded-xl shadow-md border-l-4 ${colorClass}`}>
-        <div className="flex items-center justify-between">
-            <h3 className="text-sm font-medium text-gray-500">{title}</h3>
-            {Icon && <Icon className="w-5 h-5 opacity-50" />}
-        </div>
-        <p className={`mt-1 text-3xl font-extrabold ${colorClass.replace('border-', 'text-')}`}>{value}</p>
-        {note && <p className="mt-1 text-xs text-gray-500 italic">{note}</p>}
-    </div>
-);
-
-// Componente Messaggio di Valutazione (MoM)
-const EvaluationMessage = ({ message, type }) => {
-    let bgColor, textColor;
-    switch (type) {
-        case 'EXCELLENT':
-            bgColor = 'bg-green-100';
-            textColor = 'text-green-800';
-            break;
-        case 'GOOD':
-            bgColor = 'bg-blue-100';
-            textColor = 'text-blue-800';
-            break;
-        case 'CAUTION':
-            bgColor = 'bg-yellow-100';
-            textColor = 'text-yellow-800';
-            break;
-        case 'CRITICAL':
-            bgColor = 'bg-red-100';
-            textColor = 'text-red-800';
-            break;
-        default:
-            bgColor = 'bg-cyan-100';
-            textColor = 'text-cyan-800';
-    }
-    return (
-        <div className={`p-4 rounded-xl text-lg font-bold shadow-inner ${bgColor} ${textColor}`}>
-            {message}
-        </div>
-    );
-};
-
-
-// ----------------------------------------------------------------------
-// MAIN APP COMPONENT
-// ----------------------------------------------------------------------
 
 const App = () => {
-    const [currentView, setCurrentView] = useState('Dashboard');
-    const [userId, setUserId] = useState(null);
-    const [isAuthReady, setIsAuthReady] = useState(false);
-    const [transactions, setTransactions] = useState([]);
-    const [funds, setFunds] = useState([]);
-    const [aiAnalysis, setAiAnalysis] = useState("L'IA analizzerà le tue spese...");
-    const [isAiLoading, setIsAiLoading] = useState(false);
+  const [budget, setBudget] = useState(INITIAL_BUDGET_STATE);
+  const [transactions, setTransactions] = useState([]);
+  const [isAuthReady, setIsAuthReady] = useState(false);
+  const [userId, setUserId] = useState(null);
+  const [message, setMessage] = useState(null); // Stato per messaggi di notifica
 
-    // Variabili calcolate (Totali del mese corrente - logica semplificata)
-    const currentMonthKey = new Date().toISOString().substring(0, 7);
-    const currentMonthTransactions = transactions.filter(t => t.date.startsWith(currentMonthKey));
+  // Mostra un messaggio di notifica
+  const showMessage = (text, type = 'info') => {
+    setMessage({ text, type });
+    setTimeout(() => setMessage(4000));
+  };
 
-    const totalIncome = currentMonthTransactions.filter(t => t.type === 'Entrata').reduce((sum, t) => sum + t.amount, 0);
-    const totalExpense = currentMonthTransactions.filter(t => t.type === 'Uscita').reduce((sum, t) => sum + t.amount, 0);
-    
-    // Calcolo dell'accantonamento totale (Obiettivi Mensili)
-    const totalAccantonamentoTarget = funds.reduce((sum, f) => sum + f.target, 0);
-    
-    // NUOVO CALCOLO CRITICO: Liquidità Disponibile Residua (il vero budget)
-    // Liquidità Residua = Entrate Totali - Uscite Fisse Accantonate (Target) - Risparmi Accantonati (Target)
-    const liquiditaResidua = totalIncome - totalAccantonamentoTarget;
-    
-    // Il saldo totale "contabile" (Entrate - Uscite effettive)
-    const saldoContabile = totalIncome - totalExpense;
+  // ----------------------------------------------------
+  // GESTIONE AUTENTICAZIONE E DATI (FireStore)
+  // ----------------------------------------------------
 
+  useEffect(() => {
+    // 1. Inizializzazione Auth
+    const initializeAuth = async () => {
+      try {
+        // Accesso anonimo: crea un utente temporaneo per salvare i dati.
+        const userCredential = await signInAnonymously(auth);
+        setUserId(userCredential.user.uid);
+        setIsAuthReady(true);
+        showMessage("Accesso al database completato (Anonimo).", 'success');
+      } catch (error) {
+        console.error("Firebase Auth/Init Error:", error);
+        showMessage("Errore durante l'accesso al database.", 'error');
+        setIsAuthReady(true); 
+      }
+    };
 
-    // Funzione per ottenere il percorso della collezione
-    const getUserCollectionPath = useCallback((collectionName = TRANSACTIONS_PATH) => {
-        return `artifacts/${appId}/users/${userId}/${collectionName}`;
-    }, [userId]);
+    initializeAuth();
+  }, []); 
 
-    // 1. Setup Firebase Auth e Data Listeners
-    useEffect(() => {
-        setLogLevel('error'); // Meno verboso
-        
-        // Autenticazione
-        const authPromise = async () => {
-            try {
-                if (initialAuthToken) {
-                    await signInWithCustomToken(auth, initialAuthToken);
-                } else {
-                    await signInAnonymously(auth);
-                }
-            } catch (error) {
-                console.error("Errore durante l'autenticazione:", error);
-            }
-        };
+  useEffect(() => {
+    // 2. Caricamento e Sincronizzazione Dati (onSnapshot)
+    if (!isAuthReady || !userId) return;
 
-        const unsubscribe = onAuthStateChanged(auth, (user) => {
-            if (user) {
-                setUserId(user.uid);
-            }
-            setIsAuthReady(true);
-        });
+    // Percorso dei dati privati dell'utente: /artifacts/{appId}/users/{userId}/transactions
+    const transactionsPath = `artifacts/${appId}/users/${userId}/transactions`;
+    const q = query(collection(db, transactionsPath));
 
-        if (!userId && !isAuthReady) {
-            authPromise();
-        }
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const fetchedTransactions = snapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data()
+      })).sort((a, b) => b.timestamp?.seconds - a.timestamp?.seconds); // Ordina per timestamp
 
-        return () => unsubscribe();
-    }, [isAuthReady, userId]); // Dependency array controlla l'effetto solo la prima volta
+      setTransactions(fetchedTransactions);
 
-    // 2. Data Fetching (una volta che l'autenticazione è pronta)
-    useEffect(() => {
-        if (!isAuthReady || !userId) return;
-
-        // Listener Transazioni
-        const qTrans = query(collection(db, getUserCollectionPath(TRANSACTIONS_PATH)), orderBy("date", "desc"));
-        const unsubTrans = onSnapshot(qTrans, (snapshot) => {
-            const newTransactions = snapshot.docs.map(doc => ({
-                id: doc.id,
-                ...doc.data(),
-                amount: parseFloat(doc.data().amount) 
-            }));
-            setTransactions(newTransactions);
-        }, (error) => {
-            console.error("Errore durante l'ascolto Transazioni:", error);
-        });
-        
-        // Listener Fondi (singolo documento)
-        const fundsDocRef = doc(db, getUserCollectionPath(FUNDS_PATH), "user_funds");
-        const unsubFunds = onSnapshot(fundsDocRef, (docSnapshot) => {
-            if (docSnapshot.exists() && docSnapshot.data().list) {
-                const fetchedFunds = docSnapshot.data().list.map(f => ({
-                    ...f,
-                    target: parseFloat(f.target || 0),
-                    current: parseFloat(f.current || 0)
-                }));
-                setFunds(fetchedFunds);
-            } else {
-                setFunds(DEFAULT_FUNDS);
-                // Crea il documento iniziale se non esiste
-                setDoc(fundsDocRef, { list: DEFAULT_FUNDS }, { merge: true }).catch(e => console.error("Errore creazione fondi doc:", e));
-            }
-        }, (error) => {
-            console.error("Errore durante l'ascolto Fondi:", error);
-        });
-
-        return () => {
-            unsubTrans();
-            unsubFunds();
-        };
-
-    }, [isAuthReady, userId, getUserCollectionPath]); // Dipende da auth e userId
-
-    // Calcola e aggiorna i fondi in base alle transazioni di risparmio
-    const calculatedFunds = funds.map(f => {
-        // Cerca tutte le uscite che sono state etichettate per questo fondo
-        const fundSpending = transactions
-            .filter(t => 
-                t.type === 'Uscita' && 
-                t.description && 
-                t.description.includes(f.name.replace(/\s\(.*\)/, '')) // Match sul nome senza parentesi (FSF)
-            )
-            .reduce((sum, t) => sum + t.amount, 0);
-            
-        // Se è Fondo di Copertura (FSF), calcolo le uscite reali di questo mese vs il target di accantonamento.
-        // Se è Fondo di Emergenza, accumulo le transazioni totali passate come "current".
-        let actualCurrent;
-        if (f.type === 'Copertura') {
-            const currentMonthSpending = currentMonthTransactions
-                .filter(t => 
-                    t.type === 'Uscita' && 
-                    t.description && 
-                    t.description.includes(f.name.replace(/\s\(.*\)/, ''))
-                )
-                .reduce((sum, t) => sum + t.amount, 0);
-            actualCurrent = currentMonthSpending;
-        } else {
-            // Fondo di Emergenza (totale accumulato)
-            actualCurrent = fundSpending;
-        }
-
-        return { ...f, current: actualCurrent };
+      // Ricalcola il budget (logica cruciale)
+      const totalSpent = fetchedTransactions.reduce((sum, t) => sum + (t.type === 'expense' ? t.amount : 0), 0);
+      setBudget(prev => ({
+        ...prev,
+        currentSpent: totalSpent
+      }));
+    }, (error) => {
+      console.error("Error fetching transactions:", error);
+      showMessage("Errore nel caricamento delle transazioni.", 'error');
     });
 
-    // ----------------------------------------------------------------------
-    // AZIONI DI DATO (CRUD)
-    // ----------------------------------------------------------------------
-    
-    // Elimina Transazione
-    const deleteTransaction = async (docId) => {
-        if (!userId) return;
-        // Uso un'alternativa a window.confirm (prompt/modal)
-        const isConfirmed = window.prompt("Sei sicuro di voler eliminare questa transazione? Scrivi 'sì' per confermare.")?.toLowerCase() === 'sì';
+    return () => unsubscribe(); // Cleanup: rimuovi l'ascoltatore
+  }, [isAuthReady, userId]); 
+
+  // ----------------------------------------------------
+  // LOGICA DELLE TRANSAZIONI
+  // ----------------------------------------------------
+
+  const addTransaction = useCallback(async (type, amount, description) => {
+    if (!userId) {
+      showMessage("Attendere il caricamento del database.", 'info');
+      return;
+    }
+    if (amount <= 0 || !description.trim()) {
+      showMessage("Inserire un importo valido e una descrizione.", 'warning');
+      return;
+    }
+
+    try {
+      const newTransaction = {
+        type, // 'income' or 'expense'
+        amount: parseFloat(amount),
+        description: description.trim(),
+        timestamp: serverTimestamp()
+      };
+      
+      const transactionsPath = `artifacts/${appId}/users/${userId}/transactions`;
+      await addDoc(collection(db, transactionsPath), newTransaction);
+      
+      showMessage(`Transazione di tipo ${type} aggiunta!`, 'success');
+    } catch (e) {
+      console.error("Error adding document: ", e);
+      showMessage("Errore nel salvataggio della transazione.", 'error');
+    }
+  }, [userId]);
+
+
+  // Calcoli Derivati
+  const remainingBudget = budget.income - budget.expenses - budget.currentSpent;
+  const isOverspent = remainingBudget < 0;
+
+  // ----------------------------------------------------
+  // RENDERIZZAZIONE
+  // ----------------------------------------------------
+
+  const Card = ({ title, value, icon: Icon, colorClass, footer }) => (
+    <div className={`p-5 rounded-xl shadow-lg border ${colorClass} bg-white transition-shadow hover:shadow-xl`}>
+      <div className="flex justify-between items-start">
+        <h3 className="text-sm font-medium text-gray-700 uppercase">{title}</h3>
+        <Icon className={`w-6 h-6 ${colorClass.replace('border-', 'text-')}`} />
+      </div>
+      <p className="mt-1 text-3xl font-bold text-gray-900">{value}</p>
+      {footer && <p className="mt-2 text-xs text-gray-500">{footer}</p>}
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen bg-gray-50 font-sans p-4 sm:p-8">
+      
+      {/* Sistema di Notifica */}
+      {message && (
+        <div className={`fixed top-4 right-4 p-4 rounded-lg shadow-xl text-white z-50 transition-transform transform ${
+          message.type === 'success' ? 'bg-green-500' : 
+          message.type === 'error' ? 'bg-red-500' : 
+          'bg-blue-500'
+        } flex items-center`}>
+          {message.type === 'success' && <CheckCircle className="w-5 h-5 mr-2" />}
+          {message.type === 'error' && <AlertTriangle className="w-5 h-5 mr-2" />}
+          {message.text}
+        </div>
+      )}
+
+      <header className="mb-8 text-center">
+        <h1 className="text-4xl font-extrabold text-gray-800 flex items-center justify-center">
+          <BarChart2 className="w-8 h-8 mr-2 text-indigo-600"/> Budget Planner
+        </h1>
+        <p className="text-gray-500 mt-2">ID Utente: <span className="font-mono text-xs">{userId || 'Caricamento...'}</span></p>
+      </header>
+
+      {/* Sezione Dashboard e Riepilogo */}
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 mb-10">
+        <Card 
+          title="Reddito Netto" 
+          value={`${budget.income} €`} 
+          icon={DollarSign} 
+          colorClass="border-green-400" 
+          footer="Entrate mensili stimate"
+        />
+        <Card 
+          title="Spese Variabili Totali" 
+          value={`${budget.currentSpent.toFixed(2)} €`} 
+          icon={TrendingUp} 
+          colorClass="border-yellow-400" 
+          footer="Totale speso questo mese"
+        />
+        <Card 
+          title="Obiettivo Risparmio" 
+          value={`${budget.savingsGoal} €`} 
+          icon={DollarSign} 
+          colorClass="border-blue-400" 
+          footer="Obiettivo mensile per i risparmi"
+        />
+        <Card 
+          title="Budget Rimanente" 
+          value={`${remainingBudget.toFixed(2)} €`} 
+          icon={BarChart2} 
+          colorClass={isOverspent ? 'border-red-500' : 'border-indigo-500'}
+          footer={isOverspent ? 'Attenzione: hai superato il budget!' : 'Disponibile per il resto del mese'}
+        />
+      </div>
+
+      {/* Layout Principale: Transazioni e Aggiunta */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         
-        if (isConfirmed) {
-            try {
-                await deleteDoc(doc(db, getUserCollectionPath(), docId));
-            } catch (error) {
-                console.error("Errore durante l'eliminazione:", error);
-            }
-        }
-    };
-    
-    // Aggiorna Fondi
-    const updateFunds = async (newFundsList) => {
-        if (!userId) return;
-        const fundsDocRef = doc(db, getUserCollectionPath(FUNDS_PATH), "user_funds");
-        try {
-            await setDoc(fundsDocRef, { list: newFundsList }, { merge: true });
-        } catch (e) {
-            console.error("Errore aggiornamento fondi:", e);
-        }
-    };
-    
-    // Trasferimento ad un Fondo (registra un'Uscita)
-    const transferToFund = async (id, amountStr) => {
-        const amount = parseFloat(amountStr);
-        if (isNaN(amount) || amount <= 0 || !userId) {
-            setAiAnalysis("ERRORE: Inserisci un importo valido per il trasferimento.");
-            return;
-        }
-        
-        const fund = calculatedFunds.find(f => f.id === id);
-        if (!fund) return;
-        
-        const today = new Date().toISOString().split('T')[0];
-        
-        const docData = {
-            date: today,
-            amount: amount,
-            description: `Accantonamento per ${fund.name.replace(/\s\(.*\)/, '')}`, // Pulisco il nome per la descrizione
-            type: 'Uscita', 
-            category: 'Risparmio',
-            createdAt: serverTimestamp()
-        };
-        
-        try {
-            await addDoc(collection(db, getUserCollectionPath(TRANSACTIONS_PATH)), docData);
-            setAiAnalysis(`Accantonamento di €${amount.toFixed(2)} a ${fund.name} registrato con successo come Uscita.`);
-        } catch (error) {
-            console.error("Errore nel trasferimento al fondo:", error);
-            setAiAnalysis(`ERRORE durante l'accantonamento al fondo ${fund.name}.`);
-        }
-    };
-
-    // ----------------------------------------------------------------------
-    // ANALISI IA E PIANIFICAZIONE
-    // ----------------------------------------------------------------------
-
-    // Logica di Analisi IA
-    const handleAnalyze = async () => {
-        if (!transactions.length || !userId) {
-            setAiAnalysis("Aggiungi transazioni per abilitare l'analisi.");
-            return;
-        }
-        setIsAiLoading(true);
-
-        const expenseSummary = transactions
-            .filter(t => t.type === 'Uscita')
-            .reduce((acc, t) => {
-                acc[t.category] = (acc[t.category] || 0) + t.amount;
-                return acc;
-            }, {});
-        
-        // Prompt per l'IA
-        const iaPrompt = `Sei un consulente finanziario estremamente esperto e fornisci consigli specifici in italiano.
-            
-            Analizza la seguente situazione finanziaria dell'utente, basata sulla logica di accantonamento automatico (Zero-Based Budgeting):
-            1. Entrate Totali (Mese Corrente): €${totalIncome.toFixed(2)}
-            2. Liquidità Disponibile Residua per Spese Variabili (E - Fondi Accantonati): €${liquiditaResidua.toFixed(2)}
-            3. Spese Fisse Accantonate (Target Mensile): €${totalAccantonamentoTarget.toFixed(2)}
-            4. Distribuzione Uscite (Storico): ${JSON.stringify(expenseSummary)}
-            5. Stato Fondi Accantonati: ${JSON.stringify(calculatedFunds.map(f => ({ name: f.name, current: f.current, target: f.target, type: f.type })))}
-
-            Fornisci un'analisi concisa in 3 sezioni separate e ben formattate:
-
-            **A. Valutazione Budget Residuo:**
-            - Commenta l'importo della "Liquidità Disponibile Residua" rispetto alle spese variabili medie dell'utente.
-            - Suggerisci se gli obiettivi di accantonamento (FSF/FE) sono realistici o se dovrebbero essere aumentati/diminuiti.
-
-            **B. Consigli di Spesa Variabile:**
-            - Identifica le 1-2 categorie di spesa variabile (non fissa) dove l'utente spende di più (es. Cibo, Svago) e suggerisci un taglio specifico (es. 'Taglia Svago del 15%').
-
-            **C. Suggerimenti per l'Accumulo Riserve:**
-            - Commenta lo stato di avanzamento del Fondo di Emergenza e raccomanda un'azione per accelerarne il completamento.`;
-
-        const payload = {
-            contents: [{ parts: [{ text: iaPrompt }] }],
-            systemInstruction: {
-                parts: [{ text: "Sei un analista finanziario italiano specializzato in ottimizzazione del budget e consigli di investimento generici. La tua risposta deve essere ben strutturata in un formato leggibile (usa i caratteri grassetto e liste). Rispondi con tono professionale ma incoraggiante." }]
-            },
-        };
-
-        let responseText = "Impossibile ottenere l'analisi IA. Riprova più tardi.";
-        const MAX_RETRIES = 3;
-
-        for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-            try {
-                const response = await fetch(API_URL, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(payload)
-                });
-
-                if (response.status === 429 && attempt < MAX_RETRIES - 1) {
-                    await new Promise(resolve => setTimeout(resolve, getBackoffDelay(attempt)));
-                    continue; 
-                }
-
-                if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
-
-                const result = await response.json();
-                responseText = result.candidates?.[0]?.content?.parts?.[0]?.text || responseText;
-                break; 
-            } catch (error) {
-                console.error(`Tentativo ${attempt + 1} fallito:`, error);
-                await new Promise(resolve => setTimeout(resolve, getBackoffDelay(attempt)));
-            }
-        }
-        setAiAnalysis(responseText);
-        setIsAiLoading(false);
-    };
-
-    // Logica di Pianificazione IA (Riveduta per il nuovo modello di budgeting)
-    const handlePlanning = async (e) => {
-        e.preventDefault();
-        if (!userId) return;
-        
-        const amount = parseFloat(e.target.planAmount.value);
-        const description = e.target.planDescription.value;
-        const btn = e.target.querySelector('button');
-        
-        if (isNaN(amount) || amount <= 0) {
-            alert('Inserisci un importo valido.');
-            return;
-        }
-        
-        btn.disabled = true;
-        
-        // Prompt per l'IA
-        const planningPrompt = `Sei un assistente finanziario. L'utente ha ricevuto €${amount.toFixed(2)} e vuole allocarli come segue: "${description}".
-        
-        Il tuo compito è:
-        1. Simulare l'arrivo dell'entrata.
-        2. Analizzare la richiesta e suggerire le transazioni di accantonamento e spesa da registrare.
-        3. Generare un array di oggetti JSON che rappresentano le singole transazioni di 'Uscita' o 'Entrata' necessarie per implementare la sua pianificazione.
-        4. Ogni transazione deve avere i seguenti campi: "description" (string), "amount" (number), "type" (string: 'Entrata' o 'Uscita'), "category" (string).
-        5. Usa sempre la categoria 'Risparmio' per gli accantonamenti ai fondi.
-
-        Esempio di output JSON (solo array):
-        [
-          {
-            "description": "Accantonamento per Fondo Spese Fisse Ricorrenti",
-            "amount": 500.00,
-            "type": "Uscita",
-            "category": "Risparmio"
-          },
-          {
-            "description": "Pagamento Affitto",
-            "amount": 700.00,
-            "type": "Uscita",
-            "category": "Affitto/Casa"
-          }
-        ]
-        `;
-
-        const payload = {
-            contents: [{ parts: [{ text: planningPrompt }] }],
-            systemInstruction: {
-                parts: [{ text: "Sei un analista finanziario italiano specializzato in allocazione di fondi. La tua risposta DEVE essere SOLTANTO un array di oggetti JSON valido, come specificato." }]
-            },
-            generationConfig: {
-                responseMimeType: "application/json",
-                responseSchema: {
-                    type: "ARRAY",
-                    items: {
-                        type: "OBJECT",
-                        properties: {
-                            "description": { "type": "STRING" },
-                            "amount": { "type": "NUMBER" },
-                            "type": { "type": "STRING", "enum": ["Entrata", "Uscita"] },
-                            "category": { "type": "STRING" }
-                        },
-                        required: ["description", "amount", "type", "category"]
-                    }
-                }
-            }
-        };
-
-        let responseText = null;
-        let success = false;
-        const MAX_RETRIES = 3;
-
-        for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-            try {
-                const response = await fetch(API_URL, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(payload)
-                });
-
-                if (response.status === 429 && attempt < MAX_RETRIES - 1) {
-                    await new Promise(resolve => setTimeout(resolve, getBackoffDelay(attempt)));
-                    continue; 
-                }
-
-                if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
-
-                const result = await response.json();
-                responseText = result.candidates?.[0]?.content?.parts?.[0]?.text;
-
-                if (responseText) {
-                    const parsedTransactions = JSON.parse(responseText);
-                    const today = new Date().toISOString().split('T')[0];
-                    
-                    // 1. Aggiungi la transazione di Entrata iniziale (stipendio)
-                    const initialIncomeDoc = {
-                        date: today,
-                        amount: amount,
-                        description: "Entrata principale (Stipendio/Incasso) - Pianificazione IA",
-                        type: 'Entrata',
-                        category: 'Stipendio', 
-                        createdAt: serverTimestamp()
-                    };
-                    await addDoc(collection(db, getUserCollectionPath(TRANSACTIONS_PATH)), initialIncomeDoc);
-                    
-                    // 2. Aggiungi le transazioni di Uscita/Accantonamento generate dall'IA
-                    for (const t of parsedTransactions) {
-                        const categoryRaw = t.category.trim();
-                        const category = categoryRaw.charAt(0).toUpperCase() + categoryRaw.slice(1).toLowerCase();
-                        
-                        const docData = {
-                            date: today,
-                            amount: t.amount,
-                            description: t.description,
-                            type: t.type,
-                            category: category,
-                            createdAt: serverTimestamp()
-                        };
-                        await addDoc(collection(db, getUserCollectionPath(TRANSACTIONS_PATH)), docData);
-                    }
-                    
-                    alert(`Pianificazione completata: Aggiunta un'entrata di €${amount.toFixed(2)} e ${parsedTransactions.length} transazioni di allocazione (accantonamenti e/o uscite).`);
-                    success = true;
-                    e.target.reset();
-                    break;
-                }
-            } catch (error) {
-                console.error(`Tentativo ${attempt + 1} fallito:`, error);
-                await new Promise(resolve => setTimeout(resolve, getBackoffDelay(attempt)));
-            }
-        }
-        
-        if (!success) {
-            alert("Errore critico: Impossibile completare la pianificazione IA dopo diversi tentativi.");
-        }
-
-        btn.disabled = false;
-    };
-    
-    // ----------------------------------------------------------------------
-    // VISTE E COMPONENTI
-    // ----------------------------------------------------------------------
-
-    // VIEW 1: Dashboard e Aggiunta Transazione
-    const DashboardView = () => {
-        const [transForm, setTransForm] = useState({ date: new Date().toISOString().split('T')[0], type: 'Uscita', amount: '', category: '', description: '' });
-        
-        const handleTransChange = (e) => {
-            setTransForm({ ...transForm, [e.target.id]: e.target.value });
-        };
-        
-        const handleTransSubmit = async (e) => {
+        {/* Colonna 1: Aggiungi Transazione */}
+        <div className="lg:col-span-1 bg-white p-6 rounded-xl shadow-lg h-min">
+          <h2 className="text-xl font-semibold mb-4 text-gray-700">Aggiungi Transazione</h2>
+          <form onSubmit={(e) => {
             e.preventDefault();
-            if (!userId) return;
-
-            const amount = parseFloat(transForm.amount);
-            const categoryRaw = transForm.category.trim();
-            const category = categoryRaw.charAt(0).toUpperCase() + categoryRaw.slice(1).toLowerCase();
+            const type = e.target.type.value;
+            const amount = e.target.amount.value;
+            const description = e.target.description.value;
+            addTransaction(type, amount, description);
+            e.target.reset();
+          }} className="space-y-4">
             
-            if (isNaN(amount) || amount <= 0) {
-                alert("Errore: Inserisci un importo valido (> 0).");
-                return;
-            }
-
-            const docData = {
-                date: transForm.date,
-                amount: amount,
-                description: transForm.description || `Transazione Manuale - ${category}`,
-                type: transForm.type,
-                category: category,
-                createdAt: serverTimestamp()
-            };
-
-            try {
-                await addDoc(collection(db, getUserCollectionPath(TRANSACTIONS_PATH)), docData);
-                alert(`Transazione di ${transForm.type} (€${amount.toFixed(2)}) in categoria '${category}' aggiunta con successo.`);
-                setTransForm({ ...transForm, amount: '', category: '', description: '' });
-            } catch (error) {
-                console.error("Errore nell'aggiunta manuale:", error);
-                alert("Errore durante il salvataggio della transazione.");
-            }
-        };
-
-        return (
-            <div className="space-y-8">
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                    {/* STAT CARD CRITICA: Liquidità Disponibile Residua */}
-                    <StatCard 
-                        title="Liquidità Residua Disponibile (Mese)" 
-                        value={`€ ${liquiditaResidua.toFixed(2)}`} 
-                        colorClass={liquiditaResidua >= 0 ? 'border-indigo-500 text-indigo-800' : 'border-red-500 text-red-800'}
-                        icon={DollarSign}
-                        note={`Basato su Entrate (€${totalIncome.toFixed(2)}) meno Accantonamenti Fissi/Risparmio (€${totalAccantonamentoTarget.toFixed(2)}).`}
-                    />
-                    <StatCard 
-                        title="Accantonamenti Totali (Obblighi)" 
-                        value={`€ ${totalAccantonamentoTarget.toFixed(2)}`} 
-                        colorClass="border-blue-500"
-                        icon={Save}
-                        note="Importo totale riservato per Spese Fisse e Fondi di Emergenza."
-                    />
-                    <StatCard 
-                        title="Saldo Contabile (Reale)" 
-                        value={`€ ${saldoContabile.toFixed(2)}`} 
-                        colorClass={saldoContabile >= 0 ? 'border-green-500' : 'border-red-500'}
-                        icon={TrendingUp}
-                        note={`Entrate Totali meno Uscite Totali effettive (${currentMonthKey}).`}
-                    />
-                </div>
-
-                <section className="bg-white p-6 rounded-xl shadow-lg border-l-4 border-emerald-500">
-                    <h2 className="text-2xl font-bold text-emerald-800 mb-4 flex items-center">
-                        <DollarSign className="w-6 h-6 mr-2"/> Aggiungi Transazione Manuale
-                    </h2>
-                    <form onSubmit={handleTransSubmit} className="grid grid-cols-2 md:grid-cols-5 gap-4">
-                        <input type="date" id="date" value={transForm.date} onChange={handleTransChange} required className="p-3 border rounded-lg focus:ring-2 focus:ring-emerald-500 col-span-2 md:col-span-1"/>
-                        <select id="type" value={transForm.type} onChange={handleTransChange} required className="p-3 border rounded-lg focus:ring-2 focus:ring-emerald-500">
-                            <option value="Uscita">Uscita (Spesa)</option>
-                            <option value="Entrata">Entrata (Guadagno)</option>
-                        </select>
-                        <input type="number" id="amount" value={transForm.amount} onChange={handleTransChange} placeholder="Importo (€)" step="0.01" required className="p-3 border rounded-lg focus:ring-2 focus:ring-emerald-500"/>
-                        <input type="text" id="category" value={transForm.category} onChange={handleTransChange} placeholder="Categoria (es. Cani, Affitto)" required className="p-3 border rounded-lg focus:ring-2 focus:ring-emerald-500"/>
-                        <input type="text" id="description" value={transForm.description} onChange={handleTransChange} placeholder="Descrizione (Opzionale)" className="p-3 border rounded-lg focus:ring-2 focus:ring-emerald-500 col-span-2 md:col-span-3"/>
-                        
-                        <div className="md:col-span-2 flex justify-end items-center">
-                            <button type="submit" className="bg-emerald-500 text-white font-semibold py-3 px-8 rounded-lg shadow-lg hover:bg-emerald-600 w-full md:w-auto transition">
-                                Aggiungi
-                            </button>
-                        </div>
-                    </form>
-                </section>
-                
-                <Visualizations transactions={currentMonthTransactions} />
+            <div className="flex space-x-4">
+              <label className="flex-1">
+                <span className="text-sm text-gray-600">Tipo</span>
+                <select name="type" className="mt-1 w-full p-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500">
+                  <option value="expense">Spesa</option>
+                  <option value="income">Entrata</option>
+                </select>
+              </label>
             </div>
-        );
-    };
-
-    // VIEW 2: Fondi e Pianificazione
-    const FundsPlanningView = () => {
-        const [newFundName, setNewFundName] = useState('');
-        const [isPlanningLoading, setIsPlanningLoading] = useState(false);
-        
-        const handleAddFund = async () => {
-            if (!newFundName || !userId) return;
-            const newFundId = newFundName.replace(/\s/g, '_').replace(/[^a-zA-Z0-9_]/g, '').toLowerCase();
-            if (calculatedFunds.some(f => f.id === newFundId)) {
-                alert("ERRORE: Fondo già esistente.");
-                return;
-            }
-
-            const newFundsList = [...calculatedFunds, { id: newFundId, name: newFundName, target: 0, current: 0, type: 'Risparmio' }];
-            await updateFunds(newFundsList);
-            setNewFundName('');
-        };
-        
-        // MODIFICATO: Ora aggiorna l'obiettivo di accantonamento MESE
-        const handleUpdateTarget = async (id, target) => {
-            const parsedTarget = parseFloat(target);
-            if (isNaN(parsedTarget) || parsedTarget < 0) return;
             
-            const newFundsList = calculatedFunds.map(f => f.id === id ? { ...f, target: parsedTarget } : f);
-            await updateFunds(newFundsList);
-        };
-        
-        const handlePlanningSubmit = async (e) => {
-            setIsPlanningLoading(true);
-            try {
-                await handlePlanning(e); // Chiama la logica esterna
-                e.target.reset();
-            } catch (error) {
-                console.error(error);
-            } finally {
-                setIsPlanningLoading(false);
-            }
-        };
+            <label>
+              <span className="text-sm text-gray-600">Importo (€)</span>
+              <input 
+                type="number" 
+                name="amount" 
+                step="0.01" 
+                required 
+                className="mt-1 w-full p-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500" 
+                placeholder="25.00"
+              />
+            </label>
+            
+            <label>
+              <span className="text-sm text-gray-600">Descrizione</span>
+              <input 
+                type="text" 
+                name="description" 
+                required 
+                className="mt-1 w-full p-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500" 
+                placeholder="Spesa al supermercato"
+              />
+            </label>
+            
+            <button 
+              type="submit" 
+              className="w-full bg-indigo-600 text-white p-3 rounded-lg font-bold hover:bg-indigo-700 transition-colors shadow-md"
+              disabled={!userId}
+            >
+              Aggiungi Transazione
+            </button>
+          </form>
+        </div>
 
-
-        return (
-            <div className="space-y-8">
-                <section className="bg-white p-6 rounded-xl shadow-lg border-l-4 border-purple-500">
-                    <h2 className="text-2xl font-bold text-gray-800 mb-4 flex items-center">
-                        <Database className="w-6 h-6 mr-2 text-purple-600"/> Gestione Accantonamenti (Budget Base)
-                    </h2>
-                    
-                    <div className="text-sm text-gray-600 italic mb-4 p-3 bg-purple-50 rounded-lg">
-                        Questi sono i tuoi **obiettivi di accantonamento mensile**. L'importo totale accantonato viene sottratto dalle tue entrate per calcolare la Liquidità Disponibile Residua.
-                    </div>
-                    
-                    <div className="space-y-4 mb-6">
-                        {calculatedFunds.map(f => {
-                            // Se è Fondo di Copertura (FSF) calcolo il progresso sul target mensile
-                            const target = f.type === 'Copertura' ? f.target : f.current + f.target; // Per Risparmio, il target è cumulativo
-                            const current = f.current;
-                            
-                            const percentage = f.target > 0 ? (current / f.target) * 100 : 0;
-                            const progressColor = current >= f.target ? 'bg-green-600' : 'bg-purple-600';
-                            
-                            // Visualizzazione Risparmio
-                            const isSavings = f.type === 'Risparmio';
-                            const savingsLabel = isSavings ? `Totale Accumulato` : `Spese del Mese`;
-                            const targetLabel = isSavings ? `Obiettivo Mensile (€)` : `Totale Spese Fisse Previste (€)`;
-
-                            return (
-                                <div key={f.id} className="border border-purple-200 p-4 rounded-lg bg-purple-50 shadow-sm">
-                                    <div className="flex justify-between items-center mb-2">
-                                        <h4 className="font-bold text-purple-800">{f.name}</h4>
-                                        <span className="text-2xl font-extrabold text-purple-700">€ {f.current.toFixed(2)}</span>
-                                    </div>
-                                    
-                                    <div className="flex items-center space-x-2 mb-2">
-                                        <label className="text-sm text-gray-600">{targetLabel}:</label>
-                                        <input 
-                                            type="number" 
-                                            defaultValue={f.target} 
-                                            onBlur={(e) => handleUpdateTarget(f.id, e.target.value)}
-                                            className="w-24 p-1 border rounded-md text-sm text-right focus:ring-purple-500 focus:border-purple-500"
-                                            step="0.01"
-                                        />
-                                        
-                                        <span className="ml-4 text-xs font-semibold text-gray-500">{savingsLabel}: €{current.toFixed(2)}</span>
-                                    </div>
-
-                                    {/* Barra di progresso solo per Copertura Mensile */}
-                                    {!isSavings && f.target > 0 && (
-                                        <>
-                                            <div className="w-full bg-gray-200 rounded-full h-3">
-                                                <div className="h-3 rounded-full transition-all duration-500 ease-out" style={{ width: `${Math.min(100, percentage)}%`, backgroundColor: progressColor.split('-')[1] }}></div>
-                                            </div>
-                                            <p className="text-xs text-gray-500 mt-1 flex justify-between">
-                                                <span>Copertura Spese Fisse: {percentage.toFixed(0)}%</span>
-                                                <span className={current >= f.target ? 'text-green-600 font-semibold' : 'text-purple-600'}>
-                                                    {current >= f.target ? 'Copertura OK' : `Manca: €${(Math.max(0, f.target - current)).toFixed(2)}`}
-                                                </span>
-                                            </p>
-                                        </>
-                                    )}
-                                    
-                                    <div className="mt-3 flex space-x-2">
-                                        <input type="number" id={`transferAmount_${f.id}`} placeholder="Registra Uscita (pagamento)" step="0.01" className="flex-grow p-2 border rounded-md text-sm"/>
-                                        <button 
-                                            onClick={() => transferToFund(f.id, document.getElementById(`transferAmount_${f.id}`).value)} 
-                                            className="bg-purple-400 text-white px-3 py-1 rounded-lg hover:bg-purple-500 text-sm font-semibold transition"
-                                            title="Questo registra il pagamento EFFETTIVO, non l'accantonamento"
-                                        >
-                                            <Send className="w-4 h-4 inline mr-1"/> Registra Pagamento/Acc.
-                                        </button>
-                                    </div>
-                                </div>
-                            );
-                        })}
-                    </div>
-                    
-                    <div className="mt-4 flex space-x-2">
-                        <input type="text" value={newFundName} onChange={(e) => setNewFundName(e.target.value)} placeholder="Nome Nuovo Fondo di Risparmio (Es. Vacanze)" className="flex-grow p-2 border border-gray-300 rounded-lg text-sm focus:ring-purple-500"/>
-                        <button onClick={handleAddFund} className="bg-purple-500 text-white font-semibold px-4 py-2 rounded-lg hover:bg-purple-600 text-sm shadow-md transition">
-                            <Save className="w-4 h-4 inline mr-1"/> Aggiungi Risparmio
-                        </button>
-                    </div>
-                </section>
-
-                <section className="bg-white p-6 rounded-xl shadow-lg border-l-4 border-indigo-500">
-                    <h2 className="text-2xl font-bold text-indigo-800 mb-4 flex items-center">
-                        <Zap className="w-6 h-6 mr-2"/> Pianificazione Entrate Intelligente (ZBB)
-                    </h2>
-                    <p className="text-sm text-gray-600 italic mb-4">
-                        Qui puoi simulare l'arrivo dello stipendio/incasso principale e chiedere all'IA di registrare le transazioni necessarie per l'accantonamento dei fondi e le uscite principali.
+        {/* Colonna 2: Cronologia Transazioni (Occupa 2 colonne) */}
+        <div className="lg:col-span-2 bg-white p-6 rounded-xl shadow-lg max-h-[600px] overflow-y-auto">
+          <h2 className="text-xl font-semibold mb-4 text-gray-700">Cronologia Transazioni ({transactions.length})</h2>
+          <div className="space-y-3">
+            {transactions.length > 0 ? (
+              transactions.map((t) => (
+                <div 
+                  key={t.id} 
+                  className={`p-3 rounded-lg flex justify-between items-center ${
+                    t.type === 'expense' ? 'bg-red-50 border-l-4 border-red-400' : 'bg-green-50 border-l-4 border-green-400'
+                  }`}
+                >
+                  <div>
+                    <p className="font-semibold text-gray-800">{t.description}</p>
+                    <p className="text-xs text-gray-500">
+                      {t.timestamp ? new Date(t.timestamp.seconds * 1000).toLocaleDateString('it-IT') : 'Data non disponibile'}
                     </p>
-                    <form onSubmit={handlePlanningSubmit} className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                        <input type="number" id="planAmount" placeholder="Importo Totale Ricevuto (€)" step="0.01" required className="col-span-1 p-3 border rounded-lg focus:ring-2 focus:ring-indigo-500"/>
-                        <textarea id="planDescription" placeholder="Spiega all'IA come allocare l'importo (es. Accantona FSF e FE, poi paga l'affitto e metti il resto per spese correnti)..." required className="md:col-span-2 p-3 border rounded-lg focus:ring-2 focus:ring-indigo-500 min-h-[100px]"></textarea>
-                        <div className="md:col-span-3 flex justify-end items-center">
-                            <button type="submit" className="bg-indigo-500 text-white font-semibold py-3 px-8 rounded-lg shadow-md hover:bg-indigo-600 transition" disabled={isPlanningLoading}>
-                                {isPlanningLoading ? <div className="spinner-small" /> : <Zap className="w-5 h-5 inline mr-2"/>}
-                                {isPlanningLoading ? 'Organizzazione in corso...' : 'Organizza con IA'}
-                            </button>
-                        </div>
-                    </form>
-                </section>
-            </div>
-        );
-    };
-
-    // VIEW 3: Andamento Mensile (MoM)
-    const ProgressView = () => {
-        // Calcola Riepilogo Mensile
-        const calculateMonthlySummary = (transactionsList) => {
-            const monthlyData = {};
-            transactionsList.forEach(t => {
-                const monthKey = t.date.substring(0, 7);
-                const amount = t.amount;
-                
-                if (!monthlyData[monthKey]) {
-                    monthlyData[monthKey] = { income: 0, expense: 0, netBalance: 0 };
-                }
-
-                if (t.type === 'Entrata') {
-                    monthlyData[monthKey].income += amount;
-                } else if (t.type === 'Uscita') {
-                    monthlyData[monthKey].expense += amount;
-                }
-            });
-
-            Object.keys(monthlyData).forEach(key => {
-                monthlyData[key].netBalance = monthlyData[key].income - monthlyData[key].expense;
-            });
-
-            return Object.keys(monthlyData)
-                .sort((a, b) => b.localeCompare(a))
-                .map(key => ({ monthKey: key, ...monthlyData[key] }));
-        };
-
-        const summaryList = calculateMonthlySummary(transactions);
-        
-        let momData = {
-            balanceChange: 0, incomeChange: 0, expenseReduction: 0,
-            lastMonthName: '--', evaluationMessage: "Caricamento dati per l'analisi mensile...", 
-            evaluationType: 'DEFAULT'
-        };
-
-        if (summaryList.length >= 2) {
-            const currentMonth = summaryList[0];
-            const previousMonth = summaryList[1];
-            
-            momData.balanceChange = currentMonth.netBalance - previousMonth.netBalance;
-            momData.incomeChange = currentMonth.income - previousMonth.income;
-            momData.expenseReduction = previousMonth.expense - currentMonth.expense; // Positivo se le spese sono scese
-
-            const [currentYear, currentMonthNum] = currentMonth.monthKey.split('-');
-            momData.lastMonthName = `${monthNames[parseInt(currentMonthNum) - 1]} ${currentYear}`;
-            
-            const isSavingMore = momData.balanceChange > 0;
-            const isSpendingLess = momData.expenseReduction > 0;
-            
-            if (isSavingMore && isSpendingLess) {
-                momData.evaluationMessage = "ECCELLENTE! Hai migliorato il saldo netto e ridotto le spese. Gestione finanziaria esemplare.";
-                momData.evaluationType = 'EXCELLENT';
-            } else if (isSavingMore) {
-                momData.evaluationMessage = "Molto bene! Il tuo saldo netto è migliorato, probabilmente grazie a entrate maggiori. Ottimizza le uscite per un successo ancora maggiore!";
-                momData.evaluationType = 'GOOD';
-            } else if (!isSavingMore && !isSpendingLess) {
-                momData.evaluationMessage = "ATTENZIONE: Il tuo saldo netto è peggiorato e le spese sono aumentate. Devi intervenire subito: rivedi le tue uscite non essenziali. Sei sulla cattiva strada.";
-                momData.evaluationType = 'CRITICAL';
-            } else if (!isSavingMore && isSpendingLess) {
-                momData.evaluationMessage = "Andamento da monitorare: Hai ridotto le spese (bravo!), ma il tuo saldo netto è comunque calato. Analizza il calo delle entrate.";
-                momData.evaluationType = 'CAUTION';
-            }
-        } else {
-             momData.evaluationMessage = "Non ci sono abbastanza dati (sono necessari almeno 2 mesi) per l'analisi MoM.";
-        }
-
-        const formatChange = (change, total, isExpense = false) => {
-            const isPositive = change >= 0;
-            const isGood = isExpense ? change <= 0 : isPositive; // Spesa: buono se cala (<=0)
-            const sign = isPositive ? '▲' : '▼';
-            const color = isGood ? 'text-green-600' : 'text-red-600';
-            const percentage = total !== 0 ? (Math.abs(change) / Math.abs(total) * 100).toFixed(1) : (change > 0 ? '100.0' : '0.0');
-
-            return (
-                <span className={`font-bold ${color}`}>
-                    {sign} € {Math.abs(change).toFixed(2)} <span className="text-sm font-normal">({percentage}%)</span>
-                </span>
-            );
-        };
-
-
-        return (
-            <div className="space-y-8">
-                <section className="bg-white p-6 rounded-xl shadow-lg border-l-4 border-cyan-500">
-                    <h2 className="text-2xl font-bold text-cyan-800 mb-4 flex items-center">
-                        <TrendingUp className="w-6 h-6 mr-2"/> Andamento Mensile (MoM)
-                    </h2>
-                    <div className="bg-cyan-50 p-4 rounded-xl border border-cyan-200 shadow-inner">
-                        <p className="font-semibold text-cyan-700 mb-4">Ultimo Mese Valutato: <span className="font-extrabold">{momData.lastMonthName}</span></p>
-                        
-                        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-4 text-sm">
-                            <div className="p-3 rounded-lg bg-white shadow-sm border border-gray-100">
-                                <p className="text-gray-500">Variazione Saldo Netto (MoM)</p>
-                                {summaryList.length >= 2 ? formatChange(momData.balanceChange, summaryList[1].netBalance) : <p className="text-gray-400">N/A</p>}
-                            </div>
-                            <div className="p-3 rounded-lg bg-white shadow-sm border border-gray-100">
-                                <p className="text-gray-500">Variazione Entrate (MoM)</p>
-                                {summaryList.length >= 2 ? formatChange(momData.incomeChange, summaryList[1].income) : <p className="text-gray-400">N/A</p>}
-                            </div>
-                            <div className="p-3 rounded-lg bg-white shadow-sm border border-gray-100">
-                                <p className="text-gray-500">Variazione Uscite (MoM)</p>
-                                {/* Passa isExpense=true per invertire la logica di colore (riduzione = verde) */}
-                                {summaryList.length >= 2 ? formatChange(-momData.expenseReduction, summaryList[1].expense, true) : <p className="text-gray-400">N/A</p>}
-                            </div>
-                        </div>
-
-                        <EvaluationMessage message={momData.evaluationMessage} type={momData.evaluationType} />
-                    </div>
-
-                    <h3 className="text-xl font-semibold text-gray-700 mt-8 mb-3">Cronologia Mensile</h3>
-                    <div className="overflow-x-auto rounded-lg border">
-                        <table className="min-w-full divide-y divide-gray-200">
-                            <thead className="bg-gray-50">
-                                <tr>
-                                    <th className="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Mese</th>
-                                    <th className="px-4 py-2 text-left text-xs font-medium text-green-500 uppercase">Entrate</th>
-                                    <th className="px-4 py-2 text-left text-xs font-medium text-red-500 uppercase">Uscite</th>
-                                    <th className="px-4 py-2 text-left text-xs font-medium text-blue-500 uppercase">Saldo Netto</th>
-                                </tr>
-                            </thead>
-                            <tbody className="bg-white divide-y divide-gray-200">
-                                {summaryList.length === 0 ? (
-                                    <tr><td colSpan="4" className="px-4 py-3 text-center text-gray-500">Nessuna cronologia disponibile.</td></tr>
-                                ) : (
-                                    summaryList.map(({ monthKey, income, expense, netBalance }) => {
-                                        const [year, month] = monthKey.split('-');
-                                        const monthName = `${monthNames[parseInt(month) - 1]} ${year}`;
-                                        const balanceClass = netBalance >= 0 ? 'text-blue-600' : 'text-red-600';
-
-                                        return (
-                                            <tr key={monthKey} className="hover:bg-gray-50">
-                                                <td className="px-4 py-2 whitespace-nowrap text-sm font-medium text-gray-900">{monthName}</td>
-                                                <td className="px-4 py-2 whitespace-nowrap text-sm text-green-600">€ {income.toFixed(2)}</td>
-                                                <td className="px-4 py-2 whitespace-nowrap text-sm text-red-600">€ {expense.toFixed(2)}</td>
-                                                <td className={`px-4 py-2 whitespace-nowrap text-sm font-bold ${balanceClass}`}>€ {netBalance.toFixed(2)}</td>
-                                            </tr>
-                                        );
-                                    })
-                                )}
-                            </tbody>
-                        </table>
-                    </div>
-                </section>
-            </div>
-        );
-    };
-
-    // VIEW 4: Analisi e Consigli IA
-    const AnalysisView = () => (
-        <div className="space-y-8">
-            <section className="bg-white p-6 rounded-xl shadow-lg border-l-4 border-yellow-500">
-                <h2 className="text-2xl font-bold text-gray-800 mb-4 flex items-center">
-                    <Zap className="w-6 h-6 mr-2 text-yellow-600"/> Consigli IA: Dove Risparmiare e Investire
-                </h2>
-                
-                <button onClick={handleAnalyze} className="w-full bg-yellow-500 text-gray-900 font-bold py-3 rounded-lg shadow-md hover:bg-yellow-600 transition mb-4 flex items-center justify-center" disabled={isAiLoading}>
-                    {isAiLoading ? <div className="spinner-small mr-2" /> : <RefreshCcw className="w-5 h-5 mr-2" />}
-                    {isAiLoading ? 'Analisi in corso...' : 'Ottieni Analisi e Consigli Personalizzati'}
-                </button>
-                
-                <div className="text-gray-700 bg-yellow-50 p-4 rounded-lg border border-yellow-200 whitespace-pre-wrap min-h-[200px] prose prose-sm max-w-none">
-                    {/* Renderizza il contenuto dell'analisi IA. Uso dangerouslySetInnerHTML per renderizzare il markdown formattato dall'IA */}
-                    <div dangerouslySetInnerHTML={{ __html: aiAnalysis.replace(/\*\*(.*?)\*\*/g, '<h3>$1</h3>') }} />
+                  </div>
+                  <p className={`font-bold ${t.type === 'expense' ? 'text-red-600' : 'text-green-600'}`}>
+                    {t.type === 'expense' ? '-' : '+'} {t.amount.toFixed(2)} €
+                  </p>
                 </div>
-            </section>
+              ))
+            ) : (
+              <p className="text-gray-500 italic">Nessuna transazione trovata. Aggiungi la tua prima spesa o entrata!</p>
+            )}
+          </div>
         </div>
-    );
-
-    // VIEW 5: Registro Completo delle Transazioni
-    const TransactionsView = () => {
-        return (
-            <div className="space-y-8">
-                <section className="bg-white p-6 rounded-xl shadow-lg">
-                    <h2 className="text-2xl font-bold text-gray-800 mb-4 flex items-center">
-                        <Database className="w-6 h-6 mr-2"/> Registro Completo Transazioni
-                    </h2>
-                    <div className="overflow-x-auto rounded-lg border">
-                        <table className="min-w-full divide-y divide-gray-200">
-                            <thead className="bg-gray-50">
-                                <tr>
-                                    <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Data</th>
-                                    <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Descrizione</th>
-                                    <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Categoria</th>
-                                    <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Importo</th>
-                                    <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Azioni</th>
-                                </tr>
-                            </thead>
-                            <tbody className="bg-white divide-y divide-gray-200">
-                                {transactions.length === 0 ? (
-                                    <tr><td colSpan="5" className="px-4 py-4 text-center text-gray-500">Nessuna transazione ancora registrata.</td></tr>
-                                ) : (
-                                    transactions.map(t => {
-                                        const isExpense = t.type === 'Uscita';
-                                        const amountClass = isExpense ? 'text-red-600' : 'text-green-600';
-                                        const sign = isExpense ? '-' : '+';
-
-                                        return (
-                                            <tr key={t.id} className="hover:bg-gray-100">
-                                                <td className="px-4 py-4 whitespace-nowrap text-sm text-gray-800">{t.date}</td>
-                                                <td className="px-4 py-4 whitespace-nowrap text-sm text-gray-800">{t.description}</td>
-                                                <td className="px-4 py-4 whitespace-nowrap text-sm text-gray-500">{t.category}</td>
-                                                <td className={`px-4 py-4 whitespace-nowrap text-sm font-bold ${amountClass}`}>
-                                                    {sign} € {t.amount.toFixed(2)}
-                                                </td>
-                                                <td className="px-4 py-4 whitespace-nowrap text-sm">
-                                                    <button onClick={() => deleteTransaction(t.id)} className="text-red-500 hover:text-red-700 p-1 rounded-full hover:bg-red-100 transition" title="Elimina">
-                                                        <Trash2 className="w-5 h-5"/>
-                                                    </button>
-                                                </td>
-                                            </tr>
-                                        );
-                                    })
-                                )}
-                            </tbody>
-                        </table>
-                    </div>
-                </section>
-            </div>
-        );
-    };
-
-    // Componente Grafico e Riepilogo per la Dashboard
-    const Visualizations = ({ transactions }) => {
-        const expenseSummary = transactions
-            .filter(t => t.type === 'Uscita')
-            .reduce((acc, t) => {
-                acc[t.category] = (acc[t.category] || 0) + t.amount;
-                return acc;
-            }, {});
-        
-        const totalExpense = Object.values(expenseSummary).reduce((sum, amount) => sum + amount, 0);
-        
-        let startAngle = 0;
-        const gradientParts = [];
-        const legendItems = [];
-        const sortedCategories = Object.entries(expenseSummary).sort(([, a], [, b]) => b - a);
-
-        sortedCategories.forEach(([category, amount]) => {
-            const percentage = (amount / totalExpense);
-            const color = generateConsistentColor(category);
-            
-            const endAngle = startAngle + percentage * 360;
-            gradientParts.push(`${color} ${startAngle}deg ${endAngle}deg`);
-            
-            legendItems.push({ category, amount, percentage, color });
-            startAngle = endAngle;
-        });
-
-        const pieChartStyle = {
-            background: `conic-gradient(${gradientParts.join(', ')})`,
-        };
-
-        return (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
-                {/* Grafico a Torta */}
-                <div className="bg-white p-6 rounded-xl shadow-lg border-l-4 border-fuchsia-500">
-                    <h3 className="text-xl font-semibold mb-3 flex items-center"><PieChart className="w-5 h-5 mr-2 text-fuchsia-600"/> Distribuzione Uscite (Mese Corrente)</h3>
-                    <div className="flex flex-col md:flex-row items-center justify-around">
-                        <div className="w-40 h-40 flex-shrink-0 relative">
-                            {totalExpense === 0 ? (
-                                <div className="w-full h-full rounded-full bg-gray-200 flex items-center justify-center text-xs text-gray-500">Nessuna Spesa</div>
-                            ) : (
-                                <div className="w-full h-full rounded-full border-8 border-white shadow-xl transition-all duration-700" style={pieChartStyle}></div>
-                            )}
-                        </div>
-                        <div className="mt-4 md:mt-0 md:ml-6 text-sm space-y-1 w-full max-w-xs">
-                            {legendItems.map(item => (
-                                <div key={item.category} className="flex items-center">
-                                    <span className="w-3 h-3 rounded-full mr-2" style={{ backgroundColor: item.color }}></span>
-                                    <span className="font-medium text-gray-700">{item.category}:</span>
-                                    <span className="ml-auto text-sm text-gray-600 font-bold">{item.percentage * 100 < 0.1 ? '<0.1' : (item.percentage * 100).toFixed(1)}%</span>
-                                </div>
-                            ))}
-                        </div>
-                    </div>
-                </div>
-
-                {/* Tabella Riepilogo Categorie */}
-                <div className="bg-white p-6 rounded-xl shadow-lg border-l-4 border-fuchsia-500">
-                    <h3 className="text-xl font-semibold mb-3 flex items-center"><Database className="w-5 h-5 mr-2 text-fuchsia-600"/> Riepilogo Entrate/Uscite Categorie</h3>
-                    <div className="overflow-x-auto">
-                        <table className="min-w-full divide-y divide-gray-200">
-                            <thead className="bg-gray-50">
-                                <tr>
-                                    <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">Categoria</th>
-                                    <th className="px-3 py-2 text-left text-xs font-medium text-green-500 uppercase">Entrate</th>
-                                    <th className="px-3 py-2 text-left text-xs font-medium text-red-500 uppercase">Uscite</th>
-                                </tr>
-                            </thead>
-                            <tbody className="bg-white divide-y divide-gray-200">
-                                {Object.keys(expenseSummary).length === 0 && totalIncome === 0 ? (
-                                    <tr><td colSpan="3" className="px-3 py-2 text-center text-gray-500">Nessun dato.</td></tr>
-                                ) : (
-                                    [...new Set([...Object.keys(expenseSummary), ...transactions.filter(t => t.type === 'Entrata').map(t => t.category)])]
-                                        .sort()
-                                        .map(category => {
-                                            const income = transactions.filter(t => t.type === 'Entrata' && t.category === category).reduce((sum, t) => sum + t.amount, 0);
-                                            const expense = expenseSummary[category] || 0;
-                                            
-                                            return (
-                                                <tr key={category} className="hover:bg-gray-50">
-                                                    <td className="px-3 py-2 whitespace-nowrap text-sm font-medium text-gray-900">{category}</td>
-                                                    <td className="px-3 py-2 whitespace-nowrap text-sm text-green-600">€ {income.toFixed(2)}</td>
-                                                    <td className="px-3 py-2 whitespace-nowrap text-sm text-red-600">€ {expense.toFixed(2)}</td>
-                                                </tr>
-                                            );
-                                        })
-                                )}
-                            </tbody>
-                        </table>
-                    </div>
-                </div>
-            </div>
-        );
-    };
-
-
-    // ----------------------------------------------------------------------
-    // Struttura principale dell'App
-    // ----------------------------------------------------------------------
-
-    const renderView = () => {
-        if (!isAuthReady) {
-            return <div className="p-8 text-center text-xl text-gray-500">Caricamento dell'applicazione finanziaria...</div>;
-        }
-
-        switch (currentView) {
-            case 'Dashboard':
-                return <DashboardView />;
-            case 'FondiPlanning':
-                return <FundsPlanningView />;
-            case 'Progress':
-                return <ProgressView />;
-            case 'Analysis':
-                return <AnalysisView />;
-            case 'Transactions':
-                return <TransactionsView />;
-            default:
-                return <DashboardView />;
-        }
-    };
-    
-    // Stili per il piccolo spinner
-    const spinnerStyle = `
-        @keyframes spin {
-            0% { transform: rotate(0deg); }
-            100% { transform: rotate(360deg); }
-        }
-        .spinner-small {
-            border: 3px solid #f3f3f3;
-            border-top: 3px solid #ffffff;
-            border-radius: 50%;
-            width: 15px;
-            height: 15px;
-            animation: spin 1s linear infinite;
-            display: inline-block;
-        }
-    `;
-
-    return (
-        <div className="min-h-screen bg-gray-50 pb-16">
-            <style>{spinnerStyle}</style>
-
-            {/* Navbar Mobile e Desktop */}
-            <nav className="bg-white shadow-xl sticky top-0 z-10">
-                <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-                    <div className="flex justify-between h-16">
-                        <div className="flex items-center">
-                            <div className="text-2xl font-extrabold text-indigo-700">AI Money Coach</div>
-                        </div>
-                        <div className="flex items-center space-x-2 md:space-x-4">
-                            {[
-                                { name: 'Dashboard', icon: LayoutDashboard },
-                                { name: 'FondiPlanning', label: 'Fondi/Pianif.', icon: Save },
-                                { name: 'Progress', label: 'Andamento', icon: TrendingUp },
-                                { name: 'Analysis', label: 'IA Consigli', icon: Zap },
-                                { name: 'Transactions', label: 'Registro', icon: Database },
-                            ].map((item) => (
-                                <button
-                                    key={item.name}
-                                    onClick={() => setCurrentView(item.name)}
-                                    className={`
-                                        flex items-center px-3 py-2 text-sm font-medium rounded-lg transition 
-                                        ${currentView === item.name 
-                                            ? 'bg-indigo-600 text-white shadow-md' 
-                                            : 'text-gray-600 hover:bg-gray-100 hover:text-indigo-600'
-                                        }
-                                    `}
-                                    title={item.label || item.name}
-                                >
-                                    <item.icon className="w-5 h-5" />
-                                    <span className="hidden md:inline ml-2">{item.label || item.name}</span>
-                                </button>
-                            ))}
-                        </div>
-                    </div>
-                </div>
-            </nav>
-
-            {/* Contenuto Principale */}
-            <main className="max-w-7xl mx-auto p-4 md:p-8">
-                {renderView()}
-                
-                {/* Footer ID Utente */}
-                <div className="user-id-container mt-8">
-                    <span className="font-semibold text-gray-700">ID Utente (necessario per database):</span> <span className="break-all">{userId || 'Accesso non completato.'}</span>
-                </div>
-            </main>
-        </div>
-    );
+      </div>
+      
+      {/* Footer */}
+      <footer className="mt-8 text-center text-xs text-gray-400">
+        <p>Applicazione creata con React e Firebase Firestore. Tutti i dati sono salvati nel tuo spazio Firestore privato.</p>
+      </footer>
+    </div>
+  );
 };
 
 export default App;
